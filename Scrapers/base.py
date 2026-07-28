@@ -81,21 +81,53 @@ class BaseScraper:
     # ---------- fetching ----------
 
     def _allowed(self, url: str) -> bool:
+        """Check robots.txt using the SAME session/User-Agent as real requests.
+
+        RobotFileParser.read() uses urllib with the agent 'Python-urllib/x.y',
+        which many WAFs block outright. A 403 on robots.txt makes the parser set
+        disallow_all=True, so the check reports a prohibition the site never
+        expressed. Fetching it ourselves keeps the check honest in both
+        directions: we see the real policy, and we still obey it.
+        """
         if not self.respect_robots:
             return True
-        root = urlparse(url)
-        base = f"{root.scheme}://{root.netloc}"
+
+        p = urlparse(url)
+        base = f"{p.scheme}://{p.netloc}"
+
         if base not in self._robots:
-            rp = robotparser.RobotFileParser()
-            rp.set_url(f"{base}/robots.txt")
-            try:
-                rp.read()
-            except Exception as exc:              # robots unreachable -> assume allowed
-                log.warning("robots.txt unreadable for %s: %s", base, exc)
-                rp = None
-            self._robots[base] = rp
+            self._robots[base] = self._load_robots(base)
+
         rp = self._robots[base]
-        return True if rp is None else rp.can_fetch(USER_AGENT, url)
+        if rp is None:          # no readable policy published
+            return True
+        return rp.can_fetch(USER_AGENT, url)
+
+    def _load_robots(self, base: str):
+        """Returns a parser, or None when the site publishes no usable policy."""
+        try:
+            resp = self.session.get(f"{base}/robots.txt", timeout=15)
+        except Exception as exc:
+            log.warning("robots.txt unreachable for %s (%s) - proceeding", base, exc)
+            return None
+
+        if resp.status_code in (401, 403):
+            # The site is refusing us at the server level. Not a robots policy,
+            # but it is still a refusal - don't hammer it.
+            log.warning("robots.txt returned %s for %s - treating as refusal",
+                        resp.status_code, base)
+            rp = robotparser.RobotFileParser()
+            rp.disallow_all = True
+            return rp
+
+        if resp.status_code >= 400:
+            log.info("no robots.txt at %s (HTTP %s) - proceeding",
+                     base, resp.status_code)
+            return None
+
+        rp = robotparser.RobotFileParser()
+        rp.parse(resp.text.splitlines())
+        return rp
 
     @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=2, min=2, max=20))
     def fetch(self, url: str) -> str:
